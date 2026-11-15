@@ -510,6 +510,8 @@ async def admin(interaction: discord.Interaction):
     embed.add_field(name="Anti-Spam", value="Enabled" if settings.get("automod_settings", {}).get("anti_spam", True) else "Disabled", inline=True)
     jl_settings = settings.get("joinleave_settings", {"enabled": False, "channel_id": None})
     embed.add_field(name="Join/Leave", value="Enabled" if jl_settings.get("enabled") else "Disabled", inline=True)
+    ticket_roles = settings.get("ticket_roles", [])
+    embed.add_field(name="Ticket Roles", value=str(len(ticket_roles)) if ticket_roles else "0", inline=True)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 @bot.tree.command(name="servers", description="Shows all servers the bot is in (Owner only)")
@@ -521,7 +523,7 @@ async def servers(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 # ==========================================
-# --- LOCK / UNLOCK ALL CHANNELS (ALL ROLES + MEMBERS, FULL RESTORE) ---
+# --- LOCK / UNLOCK ALL CHANNELS ---
 # ==========================================
 lock_group = app_commands.Group(name="lock", description="Lock channels")
 unlock_group = app_commands.Group(name="unlock", description="Unlock channels")
@@ -532,16 +534,13 @@ async def lock_all(interaction: discord.Interaction):
     global db_dirty
     await interaction.response.defer(ephemeral=True)
     guild = interaction.guild
-    
     backup = {}
     locked_count = 0
     errors = []
-    
     all_channels = []
     all_channels.extend(guild.categories)
     all_channels.extend(guild.text_channels)
     all_channels.extend(guild.voice_channels)
-    
     for channel in all_channels:
         try:
             channel_backup = {}
@@ -550,18 +549,13 @@ async def lock_all(interaction: discord.Interaction):
                 target_type = "role" if isinstance(target, discord.Role) else "member"
                 channel_backup[f"{target_type}_{target.id}"] = {"allow": allow.value, "deny": deny.value}
             backup[f"{channel.type}_{channel.id}"] = channel_backup
-            
             new_overwrites = dict(channel.overwrites)
-            
             for target in list(new_overwrites.keys()):
                 is_admin = False
                 if isinstance(target, discord.Role):
-                    if target.permissions.administrator or target.managed:
-                        is_admin = True
+                    if target.permissions.administrator or target.managed: is_admin = True
                 else:
-                    if target.guild_permissions.administrator or target.id in OWNER_IDS or target.id == guild.owner_id:
-                        is_admin = True
-                
+                    if target.guild_permissions.administrator or target.id in OWNER_IDS or target.id == guild.owner_id: is_admin = True
                 if not is_admin:
                     if isinstance(channel, discord.TextChannel):
                         new_overwrites[target] = discord.PermissionOverwrite(view_channel=False, send_messages=False)
@@ -569,7 +563,6 @@ async def lock_all(interaction: discord.Interaction):
                         new_overwrites[target] = discord.PermissionOverwrite(view_channel=False, connect=False)
                     else:
                         new_overwrites[target] = discord.PermissionOverwrite(view_channel=False)
-            
             everyone = guild.default_role
             if everyone not in new_overwrites:
                 if isinstance(channel, discord.TextChannel):
@@ -578,20 +571,16 @@ async def lock_all(interaction: discord.Interaction):
                     new_overwrites[everyone] = discord.PermissionOverwrite(view_channel=False, connect=False)
                 else:
                     new_overwrites[everyone] = discord.PermissionOverwrite(view_channel=False)
-            
             await channel.edit(overwrites=new_overwrites)
             locked_count += 1
         except Exception as e:
             errors.append(f"{channel.name}: {e}")
-    
     guild_id = str(guild.id)
     if guild_id not in data: data[guild_id] = {}
     data[guild_id]["lock_backup"] = backup
     db_dirty = True
-    
     embed = clean_embed(title="Lock All", description=f"Locked {locked_count} channels.")
-    if errors:
-        embed.add_field(name="Errors", value="\n".join(errors[:5]), inline=False)
+    if errors: embed.add_field(name="Errors", value="\n".join(errors[:5]), inline=False)
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 @unlock_group.command(name="all", description="Unlocks all channels (restores everything exactly)")
@@ -601,70 +590,48 @@ async def unlock_all(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
     guild = interaction.guild
     guild_id = str(guild.id)
-    
     backup = data.get(guild_id, {}).get("lock_backup", {})
     if not backup:
         embed = clean_embed(description="No lock backup found. Nothing to restore.")
         return await interaction.followup.send(embed=embed, ephemeral=True)
-    
     restored = 0
     errors = []
-    
     sorted_items = sorted(backup.items(), key=lambda x: not x[0].startswith("Category"))
-    
     for channel_key, channel_backup in sorted_items:
         try:
             parts = channel_key.split("_", 1)
             actual_id = int(parts[1])
             channel = guild.get_channel(actual_id)
-            if not channel:
-                continue
-            
+            if not channel: continue
             new_overwrites = dict(channel.overwrites)
-            
-            # WICHTIG: @everyone entfernen, falls es beim Locken hinzugefügt wurde
-            # aber nicht im Backup steht
             everyone = guild.default_role
             everyone_key = f"role_{everyone.id}"
             if everyone_key not in channel_backup:
-                if everyone in new_overwrites:
-                    del new_overwrites[everyone]
-            
-            # Alle anderen Overwrites wiederherstellen
+                if everyone in new_overwrites: del new_overwrites[everyone]
             for target_key, perms in channel_backup.items():
                 target_parts = target_key.split("_", 1)
                 target_type = target_parts[0]
                 target_id = int(target_parts[1])
-                
                 if target_type == "role":
                     target = guild.get_role(target_id)
                 else:
                     target = guild.get_member(target_id) or await bot.fetch_user(target_id)
-                
-                if not target:
-                    continue
-                
+                if not target: continue
                 allow = discord.Permissions(perms["allow"])
                 deny = discord.Permissions(perms["deny"])
                 overwrite = discord.PermissionOverwrite.from_pair(allow, deny)
-                
                 if overwrite.is_empty():
-                    if target in new_overwrites:
-                        del new_overwrites[target]
+                    if target in new_overwrites: del new_overwrites[target]
                 else:
                     new_overwrites[target] = overwrite
-            
             await channel.edit(overwrites=new_overwrites)
             restored += 1
         except Exception as e:
             errors.append(f"{channel_key}: {e}")
-    
     data[guild_id].pop("lock_backup", None)
     db_dirty = True
-    
     embed = clean_embed(title="Unlock All", description=f"Restored {restored} channels.")
-    if errors:
-        embed.add_field(name="Errors", value="\n".join(errors[:5]), inline=False)
+    if errors: embed.add_field(name="Errors", value="\n".join(errors[:5]), inline=False)
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 # ==========================================
@@ -679,10 +646,8 @@ async def ban(interaction: discord.Interaction, member: discord.Member, reason: 
     try: await member.send(embed=dm_embed, view=DMAppealView(interaction.guild_id, "ban", reason or "No reason", member.id))
     except: pass
     try:
-        await member.ban(reason=reason)
-        succ, unsucc = 1, 0
-    except:
-        succ, unsucc = 0, 1
+        await member.ban(reason=reason); succ, unsucc = 1, 0
+    except: succ, unsucc = 0, 1
     embed = clean_embed(title="Ban Executed")
     embed.add_field(name="Successful", value=str(succ), inline=True)
     embed.add_field(name="Unsuccessful", value=str(unsucc), inline=True)
@@ -696,10 +661,8 @@ async def unban(interaction: discord.Interaction, user_id: str, reason: str = No
     await interaction.response.defer()
     try:
         user = await bot.fetch_user(int(user_id))
-        await interaction.guild.unban(user, reason=reason)
-        succ, unsucc = 1, 0
-    except:
-        succ, unsucc = 0, 1
+        await interaction.guild.unban(user, reason=reason); succ, unsucc = 1, 0
+    except: succ, unsucc = 0, 1
     embed = clean_embed(title="Unban Executed")
     embed.add_field(name="Successful", value=str(succ), inline=True)
     embed.add_field(name="Unsuccessful", value=str(unsucc), inline=True)
@@ -716,10 +679,8 @@ async def kick(interaction: discord.Interaction, member: discord.Member, reason:
     try: await member.send(embed=dm_embed, view=DMAppealView(interaction.guild_id, "kick", reason or "No reason", member.id))
     except: pass
     try:
-        await member.kick(reason=reason)
-        succ, unsucc = 1, 0
-    except:
-        succ, unsucc = 0, 1
+        await member.kick(reason=reason); succ, unsucc = 1, 0
+    except: succ, unsucc = 0, 1
     embed = clean_embed(title="Kick Executed")
     embed.add_field(name="Successful", value=str(succ), inline=True)
     embed.add_field(name="Unsuccessful", value=str(unsucc), inline=True)
@@ -737,10 +698,8 @@ async def timeout(interaction: discord.Interaction, member: discord.Member, minu
     try: await member.send(embed=dm_embed, view=DMAppealView(interaction.guild_id, "timeout", reason or "No reason", member.id))
     except: pass
     try:
-        await member.timeout(timedelta(minutes=minutes), reason=reason)
-        succ, unsucc = 1, 0
-    except:
-        succ, unsucc = 0, 1
+        await member.timeout(timedelta(minutes=minutes), reason=reason); succ, unsucc = 1, 0
+    except: succ, unsucc = 0, 1
     embed = clean_embed(title="Timeout Executed")
     embed.add_field(name="Successful", value=str(succ), inline=True)
     embed.add_field(name="Unsuccessful", value=str(unsucc), inline=True)
@@ -761,8 +720,7 @@ async def purge(interaction: discord.Interaction, amount: int):
 async def warn(interaction: discord.Interaction, member: discord.Member, reason: str):
     global db_dirty
     await interaction.response.defer()
-    guild_id = str(interaction.guild.id)
-    user_id = str(member.id)
+    guild_id = str(interaction.guild.id); user_id = str(member.id)
     if guild_id not in data: data[guild_id] = {}
     if user_id not in data[guild_id]: data[guild_id][user_id] = {"balance": 0, "xp": 0, "level": 0, "warns": 0}
     data[guild_id][user_id]["warns"] += 1
@@ -864,6 +822,9 @@ async def create_role(interaction: discord.Interaction, name: str, preset: app_c
     embed.add_field(name="Position", value=pos_val, inline=True)
     await interaction.followup.send(embed=embed, ephemeral=True)
 
+# ==========================================
+# --- MUSIC SYSTEM ---
+# ==========================================
 @bot.tree.command(name="play", description="Plays music (YouTube, Spotify, SoundCloud)")
 async def play(interaction: discord.Interaction, query: str):
     if not await check_dj(interaction):
@@ -1035,6 +996,9 @@ async def tts(interaction: discord.Interaction, text: str):
     except Exception as e:
         await interaction.followup.send(embed=clean_embed(description=f"Error: {e}"))
 
+# ==========================================
+# --- ECONOMY ---
+# ==========================================
 @bot.tree.command(name="balance", description="Shows your balance")
 async def balance(interaction: discord.Interaction, member: discord.Member = None):
     member = member or interaction.user
@@ -1047,8 +1011,7 @@ async def balance(interaction: discord.Interaction, member: discord.Member = Non
 @bot.tree.command(name="daily", description="Claim your daily coins")
 async def daily(interaction: discord.Interaction):
     global db_dirty
-    guild_id = str(interaction.guild.id)
-    user_id = str(interaction.user.id)
+    guild_id = str(interaction.guild.id); user_id = str(interaction.user.id)
     if guild_id not in data: data[guild_id] = {}
     if user_id not in data[guild_id]: data[guild_id][user_id] = {"balance": 0, "xp": 0, "level": 0, "warns": 0}
     data[guild_id][user_id]["balance"] += 500
@@ -1060,8 +1023,7 @@ async def gamble(interaction: discord.Interaction, amount: int):
     global db_dirty
     if amount <= 0:
         return await interaction.response.send_message(embed=clean_embed(description="Amount must be greater than 0."))
-    guild_id = str(interaction.guild.id)
-    user_id = str(interaction.user.id)
+    guild_id = str(interaction.guild.id); user_id = str(interaction.user.id)
     if guild_id not in data: data[guild_id] = {}
     if user_id not in data[guild_id]: data[guild_id][user_id] = {"balance": 0, "xp": 0, "level": 0, "warns": 0}
     if data[guild_id][user_id]["balance"] < amount:
@@ -1075,6 +1037,9 @@ async def gamble(interaction: discord.Interaction, amount: int):
     await interaction.response.send_message(embed=embed)
     db_dirty = True
 
+# ==========================================
+# --- LEVELING & STATS ---
+# ==========================================
 @bot.tree.command(name="rank", description="Shows your level")
 async def rank(interaction: discord.Interaction, member: discord.Member = None):
     member = member or interaction.user
@@ -1124,6 +1089,9 @@ async def invites(interaction: discord.Interaction, member: discord.Member = Non
         embed = clean_embed(description="I need the Manage Server permission to track invites.")
     await interaction.response.send_message(embed=embed)
 
+# ==========================================
+# --- IMAGE MANIPULATION ---
+# ==========================================
 @bot.tree.command(name="image", description="Manipulate a profile picture")
 @app_commands.choices(effect=[app_commands.Choice(name="Blur", value="blur"), app_commands.Choice(name="Invert", value="invert"), app_commands.Choice(name="Greyscale", value="greyscale")])
 async def image(interaction: discord.Interaction, member: discord.Member = None, effect: app_commands.Choice[str] = None):
@@ -1145,6 +1113,9 @@ async def image(interaction: discord.Interaction, member: discord.Member = None,
     embed.set_image(url="attachment://manipulated.png")
     await interaction.followup.send(embed=embed, file=discord.File(buf, filename='manipulated.png'))
 
+# ==========================================
+# --- FUN & UTILITY ---
+# ==========================================
 @bot.tree.command(name="meme", description="Shows a random meme")
 async def meme(interaction: discord.Interaction):
     await interaction.response.defer()
@@ -1182,27 +1153,164 @@ async def snake(interaction: discord.Interaction):
     view = SnakeView(interaction.user.id)
     await interaction.response.send_message(embed=clean_embed(title="Snake Game", description=view.game.render_board()), view=view)
 
+# ==========================================
+# --- SUGGESTIONS ---
+# ==========================================
 @bot.tree.command(name="suggest", description="Make a suggestion")
 async def suggest(interaction: discord.Interaction, suggestion: str):
     embed = clean_embed(title="New Suggestion", description=suggestion)
     embed.set_author(name=interaction.user.name, icon_url=interaction.user.display_avatar.url)
     await interaction.response.send_message(embed=embed)
 
-class TicketView(discord.ui.View):
+# ==========================================
+# --- TICKET SYSTEM (CLAIM / CLOSE / ROLES) ---
+# ==========================================
+ticket_group = app_commands.Group(name="ticket", description="Ticket system management")
+
+class TicketControlView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+    
+    async def can_manage(self, interaction):
+        guild_id = str(interaction.guild.id)
+        ticket_roles = data.get(guild_id, {}).get("ticket_roles", [])
+        user_role_ids = [str(r.id) for r in interaction.user.roles]
+        return (any(rid in ticket_roles for rid in user_role_ids) or 
+                interaction.user.id in OWNER_IDS or 
+                interaction.user.guild_permissions.administrator)
+    
+    @discord.ui.button(label="Claim", style=discord.ButtonStyle.primary, custom_id="claim_ticket")
+    async def claim(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self.can_manage(interaction):
+            return await interaction.response.send_message("You don't have permission to manage tickets.", ephemeral=True)
+        button.disabled = True
+        button.label = f"Claimed by {interaction.user.display_name}"
+        button.style = discord.ButtonStyle.success
+        await interaction.response.edit_message(view=self)
+        await interaction.channel.send(embed=clean_embed(description=f"Ticket claimed by {interaction.user.mention}."))
+    
+    @discord.ui.button(label="Close", style=discord.ButtonStyle.danger, custom_id="close_ticket")
+    async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self.can_manage(interaction):
+            return await interaction.response.send_message("You don't have permission to manage tickets.", ephemeral=True)
+        view = CloseConfirmView()
+        await interaction.response.send_message(embed=clean_embed(description="Are you sure you want to close this ticket?"), view=view, ephemeral=True)
+
+class CloseConfirmView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=30)
+    
+    @discord.ui.button(label="Confirm Close", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(embed=clean_embed(description="Closing ticket..."), view=None)
+        try:
+            await interaction.channel.delete(reason="Ticket closed")
+        except: pass
+    
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(embed=clean_embed(description="Close cancelled."), view=None)
+
+class TicketPanelView(discord.ui.View):
     def __init__(self): super().__init__(timeout=None)
     @discord.ui.button(label="Create Ticket", style=discord.ButtonStyle.green, custom_id="create_ticket")
     async def create_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
         guild = interaction.guild
-        overwrites = {guild.default_role: discord.PermissionOverwrite(view_channel=False), interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True), guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True)}
+        guild_id = str(guild.id)
+        ticket_roles = data.get(guild_id, {}).get("ticket_roles", [])
+        
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True),
+            guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True)
+        }
+        for role_id in ticket_roles:
+            role = guild.get_role(int(role_id))
+            if role:
+                overwrites[role] = discord.PermissionOverwrite(view_channel=True, send_messages=True)
+        
         channel = await guild.create_text_channel(f'ticket-{interaction.user.name}', overwrites=overwrites)
-        await channel.send(embed=clean_embed(description=f"Welcome to your ticket {interaction.user.mention}."))
+        
+        embed = clean_embed(title="Ticket Created", description=f"Welcome {interaction.user.mention}. A staff member will assist you shortly.")
+        
+        roles_mention = "No roles configured"
+        if ticket_roles:
+            roles_mention = ", ".join([f"<@&{rid}>" for rid in ticket_roles])
+        embed.add_field(name="Staff Roles", value=roles_mention, inline=False)
+        
+        control_view = TicketControlView()
+        content = f"{interaction.user.mention}"
+        if ticket_roles:
+            content += " " + " ".join([f"<@&{rid}>" for rid in ticket_roles])
+        await channel.send(content=content, embed=embed, view=control_view, allowed_mentions=discord.AllowedMentions(roles=True, users=True))
         await interaction.response.send_message(f"Ticket created: {channel.mention}", ephemeral=True)
 
-@bot.tree.command(name="ticket", description="Creates a ticket panel")
+@ticket_group.command(name="setup", description="Creates the ticket panel")
 @owner_only()
-async def ticket(interaction: discord.Interaction):
-    await interaction.response.send_message(embed=clean_embed(title="Support Tickets", description="Click the button below to open a ticket!"), view=TicketView())
+async def ticket_setup(interaction: discord.Interaction, channel: discord.TextChannel = None):
+    target_channel = channel or interaction.channel
+    embed = clean_embed(title="Support Tickets", description="Click the button below to open a ticket!\nA staff member will assist you shortly.")
+    await target_channel.send(embed=embed, view=TicketPanelView())
+    confirm_embed = clean_embed(description=f"Ticket panel created in {target_channel.mention}.")
+    await interaction.response.send_message(embed=confirm_embed, ephemeral=True)
 
+@ticket_group.command(name="add-role", description="Add a role that can manage tickets")
+@owner_only()
+async def ticket_add_role(interaction: discord.Interaction, role: discord.Role):
+    global db_dirty
+    guild_id = str(interaction.guild.id)
+    if guild_id not in data: data[guild_id] = {}
+    if "ticket_roles" not in data[guild_id]: data[guild_id]["ticket_roles"] = []
+    if str(role.id) not in data[guild_id]["ticket_roles"]:
+        data[guild_id]["ticket_roles"].append(str(role.id))
+        db_dirty = True
+        embed = clean_embed(title="Ticket Role Added", description=f"{role.mention} can now manage tickets.")
+    else:
+        embed = clean_embed(description="This role is already a ticket manager.")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+@ticket_group.command(name="remove-role", description="Remove a role from ticket management")
+@owner_only()
+async def ticket_remove_role(interaction: discord.Interaction, role: discord.Role):
+    global db_dirty
+    guild_id = str(interaction.guild.id)
+    if guild_id not in data: data[guild_id] = {}
+    if "ticket_roles" not in data[guild_id]: data[guild_id]["ticket_roles"] = []
+    if str(role.id) in data[guild_id]["ticket_roles"]:
+        data[guild_id]["ticket_roles"].remove(str(role.id))
+        db_dirty = True
+        embed = clean_embed(title="Ticket Role Removed", description=f"{role.mention} can no longer manage tickets.")
+    else:
+        embed = clean_embed(description="This role is not a ticket manager.")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+@ticket_group.command(name="roles", description="List all roles that can manage tickets")
+@owner_only()
+async def ticket_roles(interaction: discord.Interaction):
+    guild_id = str(interaction.guild.id)
+    roles = data.get(guild_id, {}).get("ticket_roles", [])
+    if not roles:
+        embed = clean_embed(description="No ticket roles configured. Use /ticket add-role to add one.")
+    else:
+        roles_list = "\n".join([f"<@&{rid}>" for rid in roles])
+        embed = clean_embed(title="Ticket Manager Roles", description=roles_list)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+@ticket_group.command(name="close", description="Close the current ticket channel")
+@owner_only()
+async def ticket_close(interaction: discord.Interaction):
+    if not interaction.channel.name.startswith("ticket-"):
+        embed = clean_embed(description="This is not a ticket channel.")
+        return await interaction.response.send_message(embed=embed, ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await interaction.channel.delete(reason="Ticket closed by admin")
+    except:
+        pass
+
+# ==========================================
+# --- GIVEAWAYS ---
+# ==========================================
 class GiveawayView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
@@ -1230,11 +1338,15 @@ async def gstart(interaction: discord.Interaction, minutes: int, prize: str):
     else:
         await interaction.channel.send(embed=clean_embed(title="Giveaway Ended", description="No one entered the giveaway."))
 
+# ==========================================
+# --- HELP & DASHBOARD ---
+# ==========================================
 @bot.tree.command(name="help", description="Shows the detailed help menu")
 async def help(interaction: discord.Interaction):
     embed = clean_embed(title="Help Menu", description="Use /dashboard for a quick overview.")
     embed.add_field(name="Music", value="/play, /play-file, /skip, /stop, /volume, /shuffle, /grab, /nowplaying, /history, /music-info, /tts", inline=False)
-    embed.add_field(name="Admin", value="/admin, /djmode, /automod toggle, /joinleave set-channel, /ticket, /servers", inline=False)
+    embed.add_field(name="Admin", value="/admin, /djmode, /automod toggle, /joinleave set-channel, /servers", inline=False)
+    embed.add_field(name="Tickets", value="/ticket setup, /ticket add-role, /ticket remove-role, /ticket roles, /ticket close", inline=False)
     embed.add_field(name="Lock/Unlock", value="/lock all, /unlock all", inline=False)
     embed.add_field(name="Moderation", value="/ban, /unban, /kick, /timeout, /purge, /warn, /setnick", inline=False)
     embed.add_field(name="Economy", value="/balance, /daily, /gamble", inline=False)
@@ -1248,6 +1360,7 @@ async def dashboard(interaction: discord.Interaction):
     embed = clean_embed(title="Server Dashboard", description="Overview of all slash commands")
     embed.add_field(name="AutoMod", value="/automod status, /automod toggle", inline=False)
     embed.add_field(name="Join/Leave", value="/joinleave set-channel, /joinleave toggle, /joinleave status", inline=False)
+    embed.add_field(name="Tickets", value="/ticket setup, /ticket add-role, /ticket remove-role, /ticket roles, /ticket close", inline=False)
     embed.add_field(name="Lock/Unlock", value="/lock all, /unlock all", inline=False)
     embed.add_field(name="Moderation", value="/ban, /unban, /kick, /timeout, /purge, /warn, /setnick", inline=False)
     embed.add_field(name="Roles", value="/role add, /role remove, /create-role", inline=False)
@@ -1257,9 +1370,12 @@ async def dashboard(interaction: discord.Interaction):
     embed.add_field(name="Leveling", value="/rank, /leaderboard", inline=False)
     embed.add_field(name="Utility", value="/ping, /stats, /invites, /weather, /avatar, /servers", inline=False)
     embed.add_field(name="Fun & Games", value="/image, /meme, /hug, /snake", inline=False)
-    embed.add_field(name="Server", value="/suggest, /ticket, /gstart", inline=False)
+    embed.add_field(name="Server", value="/suggest, /gstart", inline=False)
     await interaction.response.send_message(embed=embed)
 
+# ==========================================
+# --- ERROR HANDLER ---
+# ==========================================
 @bot.tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     if isinstance(error, app_commands.CheckFailure):
@@ -1276,11 +1392,15 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
             await interaction.response.send_message(embed=clean_embed(title="Error", description=f"```\n{error_msg}\n```"), ephemeral=True)
     except: pass
 
+# ==========================================
+# --- BOT START ---
+# ==========================================
 bot.tree.add_command(role_group)
 bot.tree.add_command(automod_group)
 bot.tree.add_command(joinleave_group)
 bot.tree.add_command(lock_group)
 bot.tree.add_command(unlock_group)
+bot.tree.add_command(ticket_group)
 
 TOKEN = os.getenv("TOKEN")
 if not TOKEN:
