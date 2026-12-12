@@ -7,6 +7,7 @@ import json
 import os
 import random
 import re
+import time
 import requests
 import base64
 from PIL import Image, ImageFilter, ImageDraw, ImageOps
@@ -147,7 +148,7 @@ def parse_pawa_status(raw):
 
 
 def fetch_pawa_status():
-    response = requests.get(PAWA_STATUS_URL, timeout=10)
+    response = requests.get(f"{PAWA_STATUS_URL}?t={int(time.time())}", timeout=10)
     response.raise_for_status()
     return parse_pawa_status(response.text)
 
@@ -233,22 +234,22 @@ def build_status_embed(status, available, roblox_version="", roblox_ok=False):
     working = is_pawa_working(status, available, roblox_version, roblox_ok)
     support_state, _ = roblox_support(status, roblox_version, roblox_ok)
 
+    bullets = []
+    if status.get("version"):
+        bullets.append(f"• **Version:** {fit_field(status['version'], 60)}")
+    bullets.append(f"• **Roblox Version:** `{fit_field(roblox_version or 'Unavailable', 60)}`")
+    bullets.append(f"• **Roblox Support:** {support_state}")
     embed = clean_embed(
         title=f"{'🟢' if working else '🔴'} {'Working' if working else 'Not updated'}",
-        description=(
-            f"• **Version:** {fit_field(status.get('version') or 'Unknown', 60)}\n"
-            f"• **Roblox Version:** `{fit_field(roblox_version or 'Unavailable', 60)}`\n"
-            f"• **Roblox Support:** {support_state}"
-        ),
+        description="\n".join(bullets),
     )
-    embed.url = PAWA_STATUS_PAGE
 
     service_lines = []
     if available:
         for service in status["services"]:
             emoji = STATUS_EMOJIS.get(service["status"], "⚪")
             line = f"{emoji} {service['name']}"
-            if service["note"]:
+            if service["status"] != "online" and service["note"]:
                 line += f" — {service['note']}"
             service_lines.append(fit_field(line))
     if not service_lines:
@@ -349,7 +350,17 @@ async def refresh_status(guild, status=None, available=None, roblox_version="", 
 async def status_task():
     status, available, roblox_version, roblox_ok = await get_status_snapshot()
     for guild in bot.guilds:
-        if not data.get(str(guild.id), {}).get("status_channel_id"):
+        guild_id = str(guild.id)
+        saved_id = data.get(guild_id, {}).get("status_channel_id")
+        has_channel = False
+        if saved_id:
+            try:
+                has_channel = guild.get_channel(int(saved_id)) is not None
+            except (TypeError, ValueError):
+                pass
+        if not has_channel:
+            has_channel = any(ch.name in (STATUS_WORKING_NAME, STATUS_DOWN_NAME) for ch in guild.text_channels)
+        if not has_channel:
             continue
         try:
             await refresh_status(guild, status, available, roblox_version, roblox_ok)
