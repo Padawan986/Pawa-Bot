@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import random
+import re
 import requests
 import base64
 from PIL import Image, ImageFilter, ImageDraw, ImageOps
@@ -93,6 +94,189 @@ async def update_voice_status_message():
     if str(TARGET_GUILD_ID) not in data: data[str(TARGET_GUILD_ID)] = {}
     data[str(TARGET_GUILD_ID)]["voice_status_msg_id"] = msg.id
     db_dirty = True
+
+# ==========================================
+# --- PAWA-LITE LIVE STATUS ---
+# ==========================================
+PAWA_STATUS_URL = "https://padawan985.is-a.dev/pawa-lite/status/data.js"
+PAWA_STATUS_PAGE = "https://padawan985.is-a.dev/pawa-lite/status"
+STATUS_WORKING_NAME = "🟢 | Working"
+STATUS_DOWN_NAME = "🔴 | Not updated"
+STATUS_POLL_SECONDS = 30
+STATUS_LEVELS = {"online": 0, "updating": 1, "down": 2}
+STATUS_EMOJIS = {"online": "🟢", "updating": "🟡", "down": "🔴"}
+status_message_signatures = {}
+
+
+def parse_pawa_status(raw):
+    def field(source, key):
+        match = re.search(rf'{key}\s*:\s*["\']([^"\']*)["\']', source)
+        return match.group(1) if match else None
+
+    services = []
+    for block in re.findall(r'\{[^{}]*name\s*:[^{}]*\}', raw):
+        name = field(block, "name")
+        if not name:
+            continue
+        services.append({
+            "name": name,
+            "status": (field(block, "status") or "unknown").lower(),
+            "note": field(block, "note") or "",
+        })
+
+    incidents = []
+    for block in re.findall(r'\{[^{}]*title\s*:[^{}]*\}', raw):
+        incidents.append({
+            "title": field(block, "title") or "Unknown",
+            "state": (field(block, "state") or "investigating").lower(),
+            "date": field(block, "date") or "",
+            "text": field(block, "text") or "",
+        })
+
+    return {
+        "updated": field(raw, "updated") or "",
+        "notice": field(raw, "notice") or "",
+        "services": services,
+        "incidents": incidents,
+    }
+
+
+def fetch_pawa_status():
+    response = requests.get(PAWA_STATUS_URL, timeout=10)
+    response.raise_for_status()
+    return parse_pawa_status(response.text)
+
+
+async def get_pawa_status():
+    try:
+        return await asyncio.to_thread(fetch_pawa_status), True
+    except Exception as e:
+        print(f"Pawa-Lite status fetch error: {e}")
+        return {"updated": "", "notice": "", "services": [], "incidents": [], "error": str(e)}, False
+
+
+def is_pawa_working(status, available):
+    if not available or not status.get("services"):
+        return False
+    return all(s["status"] == "online" for s in status["services"])
+
+
+def fit_field(value, limit=1024):
+    return value if len(value) <= limit else value[:limit - 1] + "…"
+
+
+def build_status_embed(status, available):
+    working = is_pawa_working(status, available)
+    embed = clean_embed(
+        title="Pawa-Lite Status",
+        description=f"**{'Working' if working else 'Not updated'}**\nLive status of Pawa-Lite, checked every {STATUS_POLL_SECONDS} seconds.",
+    )
+    embed.url = PAWA_STATUS_PAGE
+
+    if available:
+        for service in status["services"]:
+            emoji = STATUS_EMOJIS.get(service["status"], "⚪")
+            value = service["status"].capitalize()
+            if service["note"]:
+                value += f" — {service['note']}"
+            embed.add_field(name=f"{emoji} {service['name']}", value=fit_field(value), inline=False)
+        if status["notice"]:
+            embed.add_field(name="Notice", value=fit_field(status["notice"]), inline=False)
+        for incident in status["incidents"][:3]:
+            value = incident["state"].capitalize()
+            if incident["text"]:
+                value += f" — {incident['text']}"
+            embed.add_field(name=f"Incident: {incident['title']}", value=fit_field(value), inline=False)
+    else:
+        embed.add_field(
+            name="Error",
+            value="Could not reach the status page. The channel is marked as not updated until it is reachable again.",
+            inline=False,
+        )
+
+    updated = status.get("updated") or "unknown"
+    embed.set_footer(text=f"Last site update: {updated}")
+    return embed
+
+
+async def get_or_create_status_channel(guild):
+    global db_dirty
+    guild_id = str(guild.id)
+    channel = None
+    saved_id = data.get(guild_id, {}).get("status_channel_id")
+    if saved_id:
+        try:
+            channel = guild.get_channel(int(saved_id))
+        except (TypeError, ValueError):
+            channel = None
+    if channel is None:
+        for candidate in guild.text_channels:
+            if candidate.name in (STATUS_WORKING_NAME, STATUS_DOWN_NAME):
+                channel = candidate
+                break
+    if channel is None:
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=True, send_messages=False),
+            guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True),
+        }
+        channel = await guild.create_text_channel(STATUS_WORKING_NAME, overwrites=overwrites, reason="Pawa-Lite status channel")
+
+    if guild_id not in data:
+        data[guild_id] = {}
+    if data[guild_id].get("status_channel_id") != str(channel.id):
+        data[guild_id]["status_channel_id"] = str(channel.id)
+        db_dirty = True
+    return channel
+
+
+async def refresh_status(guild, status=None, available=None, force=False):
+    global db_dirty
+    if status is None:
+        status, available = await get_pawa_status()
+
+    channel = await get_or_create_status_channel(guild)
+    expected_name = STATUS_WORKING_NAME if is_pawa_working(status, available) else STATUS_DOWN_NAME
+    if channel.name != expected_name:
+        await channel.edit(name=expected_name, reason="Pawa-Lite status changed")
+
+    embed = build_status_embed(status, available)
+    signature = json.dumps(status, sort_keys=True) + f"|{available}"
+    guild_id = str(guild.id)
+    message = None
+    saved_msg_id = data[guild_id].get("status_msg_id")
+    if saved_msg_id:
+        try:
+            message = await channel.fetch_message(int(saved_msg_id))
+        except (TypeError, ValueError, discord.HTTPException):
+            message = None
+
+    if message is not None:
+        if force or status_message_signatures.get(guild_id) != signature:
+            await message.edit(embed=embed)
+    else:
+        message = await channel.send(embed=embed)
+        data[guild_id]["status_msg_id"] = str(message.id)
+        db_dirty = True
+    status_message_signatures[guild_id] = signature
+    return channel
+
+
+@tasks.loop(seconds=STATUS_POLL_SECONDS)
+async def status_task():
+    status, available = await get_pawa_status()
+    for guild in bot.guilds:
+        if not data.get(str(guild.id), {}).get("status_channel_id"):
+            continue
+        try:
+            await refresh_status(guild, status, available)
+        except Exception as e:
+            print(f"Pawa-Lite status update failed in {guild.name}: {e}")
+
+
+@status_task.before_loop
+async def before_status_task():
+    await bot.wait_until_ready()
+
 
 db_dirty = False
 data = {}
@@ -320,6 +504,7 @@ async def on_ready():
         print(f"Error syncing commands: {e}")
     bot.spam_cache = {}
     if not backup_task.is_running(): backup_task.start()
+    if not status_task.is_running(): status_task.start()
     bot.loop.create_task(start_webserver())
     await asyncio.sleep(5)
     await update_voice_status_message()
@@ -512,6 +697,13 @@ async def admin(interaction: discord.Interaction):
     embed.add_field(name="Join/Leave", value="Enabled" if jl_settings.get("enabled") else "Disabled", inline=True)
     ticket_roles = settings.get("ticket_roles", [])
     embed.add_field(name="Ticket Roles", value=str(len(ticket_roles)) if ticket_roles else "0", inline=True)
+    status_channel = None
+    if settings.get("status_channel_id"):
+        try:
+            status_channel = interaction.guild.get_channel(int(settings["status_channel_id"]))
+        except (TypeError, ValueError):
+            pass
+    embed.add_field(name="Status Channel", value=status_channel.mention if status_channel else "Not set", inline=True)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 @bot.tree.command(name="servers", description="Shows all servers the bot is in (Owner only)")
@@ -1339,13 +1531,35 @@ async def gstart(interaction: discord.Interaction, minutes: int, prize: str):
         await interaction.channel.send(embed=clean_embed(title="Giveaway Ended", description="No one entered the giveaway."))
 
 # ==========================================
+# --- PAWA-LITE STATUS COMMAND ---
+# ==========================================
+@bot.tree.command(name="status", description="Sets up or updates the live Pawa-Lite status channel (Admin only)")
+@owner_only()
+async def status(interaction: discord.Interaction):
+    if interaction.guild is None:
+        return await interaction.response.send_message(embed=clean_embed(description="This command can only be used in a server."), ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    try:
+        channel = await refresh_status(interaction.guild, force=True)
+    except Exception as e:
+        return await interaction.followup.send(embed=clean_embed(title="Status Error", description=f"```\n{e}\n```"), ephemeral=True)
+    await interaction.followup.send(
+        embed=clean_embed(
+            title="Status Channel Ready",
+            description=f"Pawa-Lite status is live in {channel.mention}.\nThe channel name and message update automatically every {STATUS_POLL_SECONDS} seconds.",
+        ),
+        ephemeral=True,
+    )
+
+
+# ==========================================
 # --- HELP & DASHBOARD ---
 # ==========================================
 @bot.tree.command(name="help", description="Shows the detailed help menu")
 async def help(interaction: discord.Interaction):
     embed = clean_embed(title="Help Menu", description="Use /dashboard for a quick overview.")
     embed.add_field(name="Music", value="/play, /play-file, /skip, /stop, /volume, /shuffle, /grab, /nowplaying, /history, /music-info, /tts", inline=False)
-    embed.add_field(name="Admin", value="/admin, /djmode, /automod toggle, /joinleave set-channel, /servers", inline=False)
+    embed.add_field(name="Admin", value="/admin, /status, /djmode, /automod toggle, /joinleave set-channel, /servers", inline=False)
     embed.add_field(name="Tickets", value="/ticket setup, /ticket add-role, /ticket remove-role, /ticket roles, /ticket close", inline=False)
     embed.add_field(name="Lock/Unlock", value="/lock all, /unlock all", inline=False)
     embed.add_field(name="Moderation", value="/ban, /unban, /kick, /timeout, /purge, /warn, /setnick", inline=False)
@@ -1359,6 +1573,7 @@ async def help(interaction: discord.Interaction):
 async def dashboard(interaction: discord.Interaction):
     embed = clean_embed(title="Server Dashboard", description="Overview of all slash commands")
     embed.add_field(name="AutoMod", value="/automod status, /automod toggle", inline=False)
+    embed.add_field(name="Status", value="/status (Pawa-Lite live status channel)", inline=False)
     embed.add_field(name="Join/Leave", value="/joinleave set-channel, /joinleave toggle, /joinleave status", inline=False)
     embed.add_field(name="Tickets", value="/ticket setup, /ticket add-role, /ticket remove-role, /ticket roles, /ticket close", inline=False)
     embed.add_field(name="Lock/Unlock", value="/lock all, /unlock all", inline=False)
