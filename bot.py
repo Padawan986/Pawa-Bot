@@ -100,6 +100,7 @@ async def update_voice_status_message():
 # ==========================================
 PAWA_STATUS_URL = "https://padawan985.is-a.dev/pawa-lite/status/data.js"
 PAWA_STATUS_PAGE = "https://padawan985.is-a.dev/pawa-lite/status"
+ROBLOX_VERSION_URL = "https://weao.xyz/api/versions/current"
 STATUS_WORKING_NAME = "🟢 | Working"
 STATUS_DOWN_NAME = "🔴 | Not updated"
 STATUS_POLL_SECONDS = 30
@@ -135,6 +136,8 @@ def parse_pawa_status(raw):
 
     return {
         "updated": field(raw, "updated") or "",
+        "version": field(raw, "version") or "",
+        "latest_supported_roblox_version": field(raw, "latestSupportedRobloxVersion") or "",
         "notice": field(raw, "notice") or "",
         "services": services,
         "incidents": incidents,
@@ -152,26 +155,69 @@ async def get_pawa_status():
         return await asyncio.to_thread(fetch_pawa_status), True
     except Exception as e:
         print(f"Pawa-Lite status fetch error: {e}")
-        return {"updated": "", "notice": "", "services": [], "incidents": [], "error": str(e)}, False
+        return {"updated": "", "version": "", "latest_supported_roblox_version": "", "notice": "", "services": [], "incidents": [], "error": str(e)}, False
 
 
-def is_pawa_working(status, available):
+def fetch_roblox_version():
+    response = requests.get(ROBLOX_VERSION_URL, timeout=10)
+    response.raise_for_status()
+    payload = response.json()
+    return payload.get("Windows") or payload.get("WindowsResponse", {}).get("clientVersionUpload") or ""
+
+
+async def get_roblox_version():
+    try:
+        return await asyncio.to_thread(fetch_roblox_version), True
+    except Exception as e:
+        print(f"Roblox version fetch error: {e}")
+        return "", False
+
+
+async def get_status_snapshot():
+    status, available = await get_pawa_status()
+    roblox_version, roblox_ok = await get_roblox_version()
+    return status, available, roblox_version, roblox_ok
+
+
+def roblox_support(status, roblox_version, roblox_ok):
+    supported = status.get("latest_supported_roblox_version") or ""
+    if not supported:
+        return "Unknown", "⚪ Not configured"
+    if not roblox_ok or not roblox_version:
+        return "Unknown", "⚪ Unavailable"
+    if supported == roblox_version:
+        return "Up to date", "🟢 Up to date"
+    return "Not up to date", f"🔴 Not up to date\nSupported: {supported}\nCurrent: {roblox_version}"
+
+
+def is_pawa_working(status, available, roblox_version="", roblox_ok=False):
     if not available or not status.get("services"):
         return False
-    return all(s["status"] == "online" for s in status["services"])
+    if not all(s["status"] == "online" for s in status["services"]):
+        return False
+    supported = status.get("latest_supported_roblox_version") or ""
+    if supported and (not roblox_ok or not roblox_version or supported != roblox_version):
+        return False
+    return True
 
 
 def fit_field(value, limit=1024):
     return value if len(value) <= limit else value[:limit - 1] + "…"
 
 
-def build_status_embed(status, available):
-    working = is_pawa_working(status, available)
+def build_status_embed(status, available, roblox_version="", roblox_ok=False):
+    working = is_pawa_working(status, available, roblox_version, roblox_ok)
     embed = clean_embed(
         title="Pawa-Lite Status",
         description=f"**{'Working' if working else 'Not updated'}**\nLive status of Pawa-Lite, checked every {STATUS_POLL_SECONDS} seconds.",
     )
     embed.url = PAWA_STATUS_PAGE
+
+    if status.get("version"):
+        embed.add_field(name="Version", value=fit_field(status["version"]), inline=False)
+    embed.add_field(name="Roblox Version", value=fit_field(roblox_version or "Unavailable"), inline=False)
+    _, support_value = roblox_support(status, roblox_version, roblox_ok)
+    embed.add_field(name="Roblox Support", value=fit_field(support_value), inline=False)
 
     if available:
         for service in status["services"]:
@@ -229,18 +275,18 @@ async def get_or_create_status_channel(guild):
     return channel
 
 
-async def refresh_status(guild, status=None, available=None, force=False):
+async def refresh_status(guild, status=None, available=None, roblox_version="", roblox_ok=False, force=False):
     global db_dirty
     if status is None:
-        status, available = await get_pawa_status()
+        status, available, roblox_version, roblox_ok = await get_status_snapshot()
 
     channel = await get_or_create_status_channel(guild)
-    expected_name = STATUS_WORKING_NAME if is_pawa_working(status, available) else STATUS_DOWN_NAME
+    expected_name = STATUS_WORKING_NAME if is_pawa_working(status, available, roblox_version, roblox_ok) else STATUS_DOWN_NAME
     if channel.name != expected_name:
         await channel.edit(name=expected_name, reason="Pawa-Lite status changed")
 
-    embed = build_status_embed(status, available)
-    signature = json.dumps(status, sort_keys=True) + f"|{available}"
+    embed = build_status_embed(status, available, roblox_version, roblox_ok)
+    signature = json.dumps(status, sort_keys=True) + f"|{available}|{roblox_version}|{roblox_ok}"
     guild_id = str(guild.id)
     message = None
     saved_msg_id = data[guild_id].get("status_msg_id")
@@ -263,12 +309,12 @@ async def refresh_status(guild, status=None, available=None, force=False):
 
 @tasks.loop(seconds=STATUS_POLL_SECONDS)
 async def status_task():
-    status, available = await get_pawa_status()
+    status, available, roblox_version, roblox_ok = await get_status_snapshot()
     for guild in bot.guilds:
         if not data.get(str(guild.id), {}).get("status_channel_id"):
             continue
         try:
-            await refresh_status(guild, status, available)
+            await refresh_status(guild, status, available, roblox_version, roblox_ok)
         except Exception as e:
             print(f"Pawa-Lite status update failed in {guild.name}: {e}")
 
