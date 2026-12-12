@@ -100,6 +100,7 @@ async def update_voice_status_message():
 # ==========================================
 PAWA_STATUS_URL = "https://padawan985.is-a.dev/pawa-lite/status/data.js"
 PAWA_STATUS_PAGE = "https://padawan985.is-a.dev/pawa-lite/status"
+PAWA_WEBSITE_URL = "https://padawan985.is-a.dev/pawa-lite/"
 ROBLOX_VERSION_URL = "https://weao.xyz/api/versions/current"
 STATUS_WORKING_NAME = "🟢 | Working"
 STATUS_DOWN_NAME = "🔴 | Not updated"
@@ -107,6 +108,7 @@ STATUS_POLL_SECONDS = 30
 STATUS_LEVELS = {"online": 0, "updating": 1, "down": 2}
 STATUS_EMOJIS = {"online": "🟢", "updating": "🟡", "down": "🔴"}
 status_message_signatures = {}
+status_last_check = None
 
 
 def parse_pawa_status(raw):
@@ -174,8 +176,10 @@ async def get_roblox_version():
 
 
 async def get_status_snapshot():
+    global status_last_check
     status, available = await get_pawa_status()
     roblox_version, roblox_ok = await get_roblox_version()
+    status_last_check = datetime.now()
     return status, available, roblox_version, roblox_ok
 
 
@@ -205,29 +209,61 @@ def fit_field(value, limit=1024):
     return value if len(value) <= limit else value[:limit - 1] + "…"
 
 
+def relative_check(moment):
+    seconds = max(0, int((datetime.now() - moment).total_seconds()))
+    if seconds < 5:
+        return "just now"
+    if seconds < 60:
+        return f"{seconds} seconds ago"
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes} minute{'s' if minutes != 1 else ''} {seconds % 60}s ago"
+    hours = minutes // 60
+    return f"{hours} hour{'s' if hours != 1 else ''} {minutes % 60}m ago"
+
+
+class StatusLinksView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.add_item(discord.ui.Button(label="Status Page", style=discord.ButtonStyle.link, url=PAWA_STATUS_PAGE, row=0))
+        self.add_item(discord.ui.Button(label="Website", style=discord.ButtonStyle.link, url=PAWA_WEBSITE_URL, row=0))
+
+
 def build_status_embed(status, available, roblox_version="", roblox_ok=False):
     working = is_pawa_working(status, available, roblox_version, roblox_ok)
+    support_state, _ = roblox_support(status, roblox_version, roblox_ok)
+
     embed = clean_embed(
-        title="Pawa-Lite Status",
-        description=f"**{'Working' if working else 'Not updated'}**\nLive status of Pawa-Lite, checked every {STATUS_POLL_SECONDS} seconds.",
+        title=f"{'🟢' if working else '🔴'} {'Working' if working else 'Not updated'}",
+        description=(
+            f"• **Version:** {fit_field(status.get('version') or 'Unknown', 60)}\n"
+            f"• **Roblox Version:** `{fit_field(roblox_version or 'Unavailable', 60)}`\n"
+            f"• **Roblox Support:** {support_state}"
+        ),
     )
     embed.url = PAWA_STATUS_PAGE
 
-    if status.get("version"):
-        embed.add_field(name="Version", value=fit_field(status["version"]), inline=False)
-    embed.add_field(name="Roblox Version", value=fit_field(roblox_version or "Unavailable"), inline=False)
-    _, support_value = roblox_support(status, roblox_version, roblox_ok)
-    embed.add_field(name="Roblox Support", value=fit_field(support_value), inline=False)
-
+    service_lines = []
     if available:
         for service in status["services"]:
             emoji = STATUS_EMOJIS.get(service["status"], "⚪")
-            value = service["status"].capitalize()
+            line = f"{emoji} {service['name']}"
             if service["note"]:
-                value += f" — {service['note']}"
-            embed.add_field(name=f"{emoji} {service['name']}", value=fit_field(value), inline=False)
-        if status["notice"]:
-            embed.add_field(name="Notice", value=fit_field(status["notice"]), inline=False)
+                line += f" — {service['note']}"
+            service_lines.append(fit_field(line))
+    if not service_lines:
+        service_lines = ["⚪ No service data available"]
+    embed.add_field(name="Services", value="\n".join(service_lines), inline=False)
+
+    if support_state == "Not up to date":
+        embed.add_field(
+            name="Version check",
+            value=f"Supported: `{status.get('latest_supported_roblox_version') or 'unknown'}`\nCurrent: `{roblox_version or 'unknown'}`",
+            inline=False,
+        )
+    if status.get("notice"):
+        embed.add_field(name="Notice", value=fit_field(status["notice"]), inline=False)
+    if available:
         for incident in status["incidents"][:3]:
             value = incident["state"].capitalize()
             if incident["text"]:
@@ -240,8 +276,8 @@ def build_status_embed(status, available, roblox_version="", roblox_ok=False):
             inline=False,
         )
 
-    updated = status.get("updated") or "unknown"
-    embed.set_footer(text=f"Last site update: {updated}")
+    moment = status_last_check or datetime.now()
+    embed.set_footer(text=f"Auto-updated · Last check: {relative_check(moment)}")
     return embed
 
 
@@ -286,7 +322,9 @@ async def refresh_status(guild, status=None, available=None, roblox_version="", 
         await channel.edit(name=expected_name, reason="Pawa-Lite status changed")
 
     embed = build_status_embed(status, available, roblox_version, roblox_ok)
-    signature = json.dumps(status, sort_keys=True) + f"|{available}|{roblox_version}|{roblox_ok}"
+    check_stamp = int((status_last_check or datetime.now()).timestamp())
+    signature = json.dumps(status, sort_keys=True) + f"|{available}|{roblox_version}|{roblox_ok}|{check_stamp}"
+    view = StatusLinksView()
     guild_id = str(guild.id)
     message = None
     saved_msg_id = data[guild_id].get("status_msg_id")
@@ -298,9 +336,9 @@ async def refresh_status(guild, status=None, available=None, roblox_version="", 
 
     if message is not None:
         if force or status_message_signatures.get(guild_id) != signature:
-            await message.edit(embed=embed)
+            await message.edit(embed=embed, view=view)
     else:
-        message = await channel.send(embed=embed)
+        message = await channel.send(embed=embed, view=view)
         data[guild_id]["status_msg_id"] = str(message.id)
         db_dirty = True
     status_message_signatures[guild_id] = signature
