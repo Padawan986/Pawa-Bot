@@ -1378,7 +1378,10 @@ async def ravechannel(interaction: discord.Interaction):
         data[guild_id]["rave_enabled"] = True
         db_dirty = True
     except Exception as e:
-        return await interaction.followup.send(embed=clean_embed(title="Rave Error", description=f"```\n{e}\n```"), ephemeral=True)
+        detail = str(e)
+        if "library needed" in detail:
+            detail = "Voice dependencies are missing on the host. Install `discord.py[voice]` (includes PyNaCl and davey) and redeploy."
+        return await interaction.followup.send(embed=clean_embed(title="Rave Error", description=f"```\n{detail}\n```"), ephemeral=True)
     await interaction.followup.send(
         embed=clean_embed(
             title="Rave Channel Ready",

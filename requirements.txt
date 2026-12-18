@@ -1,6 +1,7 @@
-discord.py
+discord.py[voice]
 yt-dlp
 PyNaCl
+davey>=0.1.0
 requests
 Pillow
 python-dotenv
