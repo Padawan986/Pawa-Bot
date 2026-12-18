@@ -1329,13 +1329,26 @@ async def get_or_create_rave_channel(guild):
     return channel
 
 
+class RaveAudioSource(discord.PCMVolumeTransformer):
+    def __init__(self, source):
+        super().__init__(source, volume=0.5)
+        self.last_data_time = time.time()
+        self.total_bytes = 0
+
+    def read(self):
+        data = super().read()
+        if data:
+            self.last_data_time = time.time()
+            self.total_bytes += len(data)
+        return data
+
+
 def rave_source():
     if not os.path.isfile(RAVE_AUDIO_PATH):
         raise RuntimeError(f"Rave audio file missing: {RAVE_AUDIO_PATH}")
     print(f"Rave source: {RAVE_AUDIO_PATH} ({os.path.getsize(RAVE_AUDIO_PATH)} bytes) | ffmpeg: {shutil.which('ffmpeg')}", flush=True)
-    return discord.PCMVolumeTransformer(
-        discord.FFmpegPCMAudio(RAVE_AUDIO_PATH, before_options="-stream_loop -1", options="-vn", stderr=io.BytesIO()),
-        volume=0.5,
+    return RaveAudioSource(
+        discord.FFmpegPCMAudio(RAVE_AUDIO_PATH, before_options="-stream_loop -1", options="-vn", stderr=io.BytesIO())
     )
 
 
@@ -1362,6 +1375,11 @@ async def rave_watchdog():
         if not data.get(guild_id, {}).get("rave_enabled"):
             continue
         try:
+            voice_client = guild.voice_client
+            source = voice_client.source if voice_client else None
+            if isinstance(source, RaveAudioSource) and time.time() - source.last_data_time > 45:
+                print(f"Rave watchdog: no audio bytes for 45s in {guild.name}, restarting playback", flush=True)
+                voice_client.stop()
             await start_rave(guild)
         except Exception as e:
             print(f"Rave watchdog error in {guild.name}: {e}")
