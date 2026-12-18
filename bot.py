@@ -600,6 +600,7 @@ async def on_ready():
     bot.spam_cache = {}
     if not backup_task.is_running(): backup_task.start()
     if not status_task.is_running(): status_task.start()
+    if not rave_watchdog.is_running(): rave_watchdog.start()
     bot.loop.create_task(start_webserver())
     await asyncio.sleep(5)
     await update_voice_status_message()
@@ -799,6 +800,8 @@ async def admin(interaction: discord.Interaction):
         except (TypeError, ValueError):
             pass
     embed.add_field(name="Status Channel", value=status_channel.mention if status_channel else "Not set", inline=True)
+    rave_channel = get_rave_channel(interaction.guild)
+    embed.add_field(name="Rave Channel", value=rave_channel.mention if rave_channel else "Not set", inline=True)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 @bot.tree.command(name="servers", description="Shows all servers the bot is in (Owner only)")
@@ -1284,6 +1287,108 @@ async def tts(interaction: discord.Interaction, text: str):
         await interaction.followup.send(embed=clean_embed(description=f"Error: {e}"))
 
 # ==========================================
+# --- 24/7 RAVE CHANNEL ---
+# ==========================================
+RAVE_CHANNEL_NAME = "rave"
+RAVE_AUDIO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "wave.mp3")
+
+
+def get_rave_channel(guild):
+    guild_id = str(guild.id)
+    saved_id = data.get(guild_id, {}).get("rave_channel_id")
+    if saved_id:
+        try:
+            channel = guild.get_channel(int(saved_id))
+            if channel:
+                return channel
+        except (TypeError, ValueError):
+            pass
+    for channel in guild.voice_channels:
+        if channel.name.lower() == RAVE_CHANNEL_NAME:
+            return channel
+    return None
+
+
+async def get_or_create_rave_channel(guild):
+    global db_dirty
+    channel = get_rave_channel(guild)
+    if channel is None:
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=True, connect=True, speak=True),
+            guild.me: discord.PermissionOverwrite(view_channel=True, connect=True, speak=True),
+        }
+        channel = await guild.create_voice_channel(RAVE_CHANNEL_NAME, overwrites=overwrites, reason="24/7 rave channel")
+    guild_id = str(guild.id)
+    if guild_id not in data:
+        data[guild_id] = {}
+    if data[guild_id].get("rave_channel_id") != str(channel.id):
+        data[guild_id]["rave_channel_id"] = str(channel.id)
+        db_dirty = True
+    return channel
+
+
+def rave_source():
+    return discord.PCMVolumeTransformer(
+        discord.FFmpegPCMAudio(RAVE_AUDIO_PATH, before_options="-stream_loop -1", options="-vn"),
+        volume=0.5,
+    )
+
+
+async def start_rave(guild):
+    channel = await get_or_create_rave_channel(guild)
+    voice_client = guild.voice_client
+    if voice_client is None:
+        voice_client = await channel.connect()
+    elif voice_client.channel != channel:
+        await voice_client.move_to(channel)
+    if not voice_client.is_playing():
+        voice_client.play(rave_source(), after=lambda e: print(f"Rave playback error: {e}") if e else None)
+    return channel
+
+
+@tasks.loop(seconds=60)
+async def rave_watchdog():
+    for guild in bot.guilds:
+        guild_id = str(guild.id)
+        if not data.get(guild_id, {}).get("rave_enabled"):
+            continue
+        try:
+            await start_rave(guild)
+        except Exception as e:
+            print(f"Rave watchdog error in {guild.name}: {e}")
+
+
+@rave_watchdog.before_loop
+async def before_rave_watchdog():
+    await bot.wait_until_ready()
+
+
+@bot.tree.command(name="ravechannel", description="Creates a 24/7 rave voice channel (Admin only)")
+@owner_only()
+async def ravechannel(interaction: discord.Interaction):
+    global db_dirty
+    if interaction.guild is None:
+        return await interaction.response.send_message(embed=clean_embed(description="This command can only be used in a server."), ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    try:
+        channel = await start_rave(interaction.guild)
+        guild_id = str(interaction.guild.id)
+        if guild_id not in data:
+            data[guild_id] = {}
+        data[guild_id]["rave_enabled"] = True
+        db_dirty = True
+    except Exception as e:
+        return await interaction.followup.send(embed=clean_embed(title="Rave Error", description=f"```\n{e}\n```"), ephemeral=True)
+    await interaction.followup.send(
+        embed=clean_embed(
+            title="Rave Channel Ready",
+            description=f"The bot now chills 24/7 in {channel.mention} and loops **Wave.mp3**.\nIt rejoins automatically after a restart.",
+        ),
+        ephemeral=True,
+    )
+
+
+# ==========================================
 # --- ECONOMY ---
 # ==========================================
 @bot.tree.command(name="balance", description="Shows your balance")
@@ -1654,7 +1759,7 @@ async def status(interaction: discord.Interaction):
 async def help(interaction: discord.Interaction):
     embed = clean_embed(title="Help Menu", description="Use /dashboard for a quick overview.")
     embed.add_field(name="Music", value="/play, /play-file, /skip, /stop, /volume, /shuffle, /grab, /nowplaying, /history, /music-info, /tts", inline=False)
-    embed.add_field(name="Admin", value="/admin, /status, /djmode, /automod toggle, /joinleave set-channel, /servers", inline=False)
+    embed.add_field(name="Admin", value="/admin, /status, /ravechannel, /djmode, /automod toggle, /joinleave set-channel, /servers", inline=False)
     embed.add_field(name="Tickets", value="/ticket setup, /ticket add-role, /ticket remove-role, /ticket roles, /ticket close", inline=False)
     embed.add_field(name="Lock/Unlock", value="/lock all, /unlock all", inline=False)
     embed.add_field(name="Moderation", value="/ban, /unban, /kick, /timeout, /purge, /warn, /setnick", inline=False)
@@ -1669,6 +1774,7 @@ async def dashboard(interaction: discord.Interaction):
     embed = clean_embed(title="Server Dashboard", description="Overview of all slash commands")
     embed.add_field(name="AutoMod", value="/automod status, /automod toggle", inline=False)
     embed.add_field(name="Status", value="/status (Pawa-Lite live status channel)", inline=False)
+    embed.add_field(name="Rave", value="/ravechannel (24/7 voice channel with Wave.mp3)", inline=False)
     embed.add_field(name="Join/Leave", value="/joinleave set-channel, /joinleave toggle, /joinleave status", inline=False)
     embed.add_field(name="Tickets", value="/ticket setup, /ticket add-role, /ticket remove-role, /ticket roles, /ticket close", inline=False)
     embed.add_field(name="Lock/Unlock", value="/lock all, /unlock all", inline=False)
