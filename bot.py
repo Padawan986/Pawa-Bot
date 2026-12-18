@@ -7,6 +7,7 @@ import json
 import os
 import random
 import re
+import shutil
 import time
 import requests
 import base64
@@ -591,6 +592,7 @@ class SnakeView(discord.ui.View):
 @bot.event
 async def on_ready():
     print(f'MEGA BOT ONLINE: {bot.user.name}')
+    print(f"Rave audio: {RAVE_AUDIO_PATH} | present: {os.path.isfile(RAVE_AUDIO_PATH)} | ffmpeg: {shutil.which('ffmpeg')}")
     load_db()
     try:
         synced = await bot.tree.sync()
@@ -1328,8 +1330,11 @@ async def get_or_create_rave_channel(guild):
 
 
 def rave_source():
+    if not os.path.isfile(RAVE_AUDIO_PATH):
+        raise RuntimeError(f"Rave audio file missing: {RAVE_AUDIO_PATH}")
+    print(f"Rave source: {RAVE_AUDIO_PATH} ({os.path.getsize(RAVE_AUDIO_PATH)} bytes) | ffmpeg: {shutil.which('ffmpeg')}")
     return discord.PCMVolumeTransformer(
-        discord.FFmpegPCMAudio(RAVE_AUDIO_PATH, before_options="-stream_loop -1", options="-vn"),
+        discord.FFmpegPCMAudio(RAVE_AUDIO_PATH, before_options="-stream_loop -1", options="-vn", stderr=io.BytesIO()),
         volume=0.5,
     )
 
@@ -1342,7 +1347,11 @@ async def start_rave(guild):
     elif voice_client.channel != channel:
         await voice_client.move_to(channel)
     if not voice_client.is_playing():
-        voice_client.play(rave_source(), after=lambda e: print(f"Rave playback error: {e}") if e else None)
+        print(f"Rave starting playback in {guild.name} / {channel.name}")
+        voice_client.play(
+            rave_source(),
+            after=lambda e: print(f"Rave playback ended with error: {e}") if e else print("Rave playback ended"),
+        )
     return channel
 
 
